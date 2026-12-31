@@ -1,5 +1,5 @@
 {
-  "version": "2.0.0",
+  "version": "2.1.0",
   "profileName": "Mayflash W012 — Modern XInput + Rumble",
   "publisher": "Vivimagic",
   "copyright": "Copyright (c) 2026 Ashley Glover. All Rights Reserved.",
@@ -172,7 +172,7 @@
       "faceLayout": "xbox-spatial",
       "useNintendoButtonLayout": false,
       "zMapping": "rb",
-      "dualStageTriggerClick": "bumper"
+      "dualStageTriggerClick": "none"
     },
     {
       "id": "elden-ring",
@@ -181,7 +181,7 @@
       "faceLayout": "xbox-spatial",
       "useNintendoButtonLayout": false,
       "zMapping": "rb",
-      "dualStageTriggerClick": "bumper"
+      "dualStageTriggerClick": "none"
     },
     {
       "id": "retroarch",

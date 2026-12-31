@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [v2.1.0] — 2026-12-31
+
+### Added
+- **In-App Live Bridge Controls (Full System Tray Parity)**: Added a dedicated **Bridge Controls** button right in the **Vivimagic GC Suite** header and upgraded the Settings dialog with two tabs (**Live Bridge Controls** and **General, Tray & Updates**) so every single bridge control is directly accessible inside the app — even when the System Tray icon is hidden.
+- **Complete Live Hot-Reload Controls in the App**:
+  - **Nintendo Button Layout (`A↔B, X↔Y`)** (`OFF` / `ON`)
+  - **Virtual Controller Mode** (`Xbox 360` / `Sony DualShock 4`)
+  - **Trigger Curve** (`Pure Analog (0-100%)` / `Hair-Trigger (Digital)` / `Analog + Hard Click`)
+  - **Dolphin Handover Mode** (`Foreground Focus Only` / `Any Open Dolphin Window`)
+  - **Runtime Bridge Controls**: `Pause Bridge for Dolphin` / `Resume Bridge`, `Re-Center All Sticks (P1-P4)`, and `Exit Vivimagic Bridge` / `Start Vivimagic Bridge`, plus a live bridge status indicator.
+- **Bidirectional Real-Time Bridge Synchronization**: Changes made in the app update `live_config.ini`, apply to `VivimagicBridge.exe` within 200 ms, refresh System Tray menu labels automatically, and persist across restarts.
+
+### Fixed
+- **System Tray Menu Ampersand**: Fixed `Open Setup & Live Tester...` in the Windows System Tray pop-up menu so the `&` character renders properly instead of being parsed as a mnemonic shortcut.
+
+---
+
 ## [v2.0.0] — 2026-11-23
 
 ### Added

@@ -1,11 +1,11 @@
-# Vivimagic GC Suite — Cloud Release Builder (v2.0.0)
+# Vivimagic GC Suite — Cloud Release Builder (v2.1.0)
 # Copyright (c) 2026 Ashley Glover. All Rights Reserved.
 # Publisher: Vivimagic (https://github.com/Vivimagic)
 #
 # Builds native Windows (.exe), macOS (.dmg + .app.zip), and Linux (.deb + .tar.gz + .sh)
 # packages in parallel on GitHub-hosted cloud runners without needing macOS or Linux locally.
 
-name: Build v2.0.0 Release (Win + macOS + Linux)
+name: Build v2.1.0 Release (Win + macOS + Linux)
 
 on:
   push:
@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to publish (e.g. v2.0.0)'
+        description: 'Release tag to publish (e.g. v2.1.0)'
         required: true
-        default: 'v2.0.0'
+        default: 'v2.1.0'
       prerelease:
         description: 'Mark GitHub Release as Pre-release (beta / test build)'
         required: false
@@ -24,10 +24,10 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
-  DEFAULT_TAG: 'v2.0.0'
+  DEFAULT_TAG: 'v2.1.0'
 
 jobs:
   build-windows:
@@ -40,10 +40,17 @@ jobs:
       - name: Resolve release tag
         id: meta
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.release_tag }}" } else { "${{ github.ref_name }}" }
-          if (-not $tag) { $tag = "$env:DEFAULT_TAG" }
-          echo "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          $tag = if ($env:EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_TAG } else { $env:REF_NAME }
+          if (-not $tag) { $tag = $env:DEFAULT_TAG }
+          if ($tag -notmatch '^[vV]?[0-9A-Za-z._-]+$') {
+            throw "Invalid release tag format."
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Restore optional Authenticode PFX from secrets
         shell: pwsh
@@ -65,8 +72,11 @@ jobs:
 
       - name: Stage Windows release artifact
         shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $tag = $env:TAG
+          if ($tag -notmatch '^[vV]?[0-9A-Za-z._-]+$') { throw "Invalid release tag format." }
           if (-not (Test-Path -LiteralPath "Vivimagic GC Suite.exe")) {
             throw "Expected Vivimagic GC Suite.exe was not generated."
           }
@@ -89,14 +99,21 @@ jobs:
 
       - name: Resolve release tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.release_tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
-            TAG="${{ github.ref_name }}"
+            TAG="$REF_NAME"
           fi
           TAG="${TAG:-$DEFAULT_TAG}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          case "$TAG" in
+            *[!0-9A-Za-z._-]*|'') echo "Invalid release tag format." >&2; exit 1 ;;
+          esac
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Build native Vivimagic GC Suite.app (.icns + codesign)
         env:
@@ -105,61 +122,95 @@ jobs:
           tr -d '\r' < Vivimagic-Build-macOS-App.command > Vivimagic-Build-macOS-App.command.lf
           mv Vivimagic-Build-macOS-App.command.lf Vivimagic-Build-macOS-App.command
           chmod +x Vivimagic-Build-macOS-App.command
+          bash -n Vivimagic-Build-macOS-App.command
           ./Vivimagic-Build-macOS-App.command
           test -d "Vivimagic GC Suite.app"
+          plutil -lint "Vivimagic GC Suite.app/Contents/Info.plist"
+          bash -n "Vivimagic GC Suite.app/Contents/MacOS/VivimagicSetup"
+          codesign --verify --deep --strict "Vivimagic GC Suite.app"
 
-      - name: Optional Apple Developer ID Sign & Notarize (.app)
+      - name: Package macOS .dmg & .zip + Optional Apple Developer ID Sign & Notarize
         env:
+          TAG: ${{ steps.meta.outputs.tag }}
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          case "$TAG" in
+            *[!0-9A-Za-z._-]*|'') echo "Invalid release tag format." >&2; exit 1 ;;
+          esac
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/vivimagic-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/vivimagic-devid.p12"
+          SIGN_ID=""
+          cleanup_signing() {
+            rm -f "$CERT_PATH" "$RUNNER_TEMP/notarize-app.zip"
+            if [ -f "$KEYCHAIN_PATH" ]; then
+              security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_signing EXIT
+
           if [ -n "$MACOS_CERT_P12_BASE64" ] && [ -n "$MACOS_CERT_PASSWORD" ]; then
-            echo "[INFO] Importing Apple Developer ID certificate from GitHub Secrets..."
-            KEYCHAIN_PATH="$RUNNER_TEMP/vivimagic-signing.keychain-db"
-            CERT_PATH="$RUNNER_TEMP/vivimagic-devid.p12"
+            echo "[INFO] Importing Apple Developer ID certificate into ephemeral keychain..."
+            KC_PASS="$(openssl rand -hex 24)"
+            umask 077
             printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
-            security create-keychain -p "vivimagic-ci" "$KEYCHAIN_PATH"
+            security create-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
             security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-            security unlock-keychain -p "vivimagic-ci" "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
             security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN_PATH"
             security list-keychains -d user -s "$KEYCHAIN_PATH"
             SIGN_ID="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep "Developer ID Application" | head -n 1 | awk -F'"' '{print $2}')"
             if [ -n "$SIGN_ID" ]; then
               codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "Vivimagic GC Suite.app"
-              echo "[OK] Signed with Developer ID: $SIGN_ID"
+              codesign --verify --deep --strict --verbose=2 "Vivimagic GC Suite.app"
+              echo "[OK] Signed .app with Developer ID: $SIGN_ID"
               if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
-                ditto -c -k --keepParent "Vivimagic GC Suite.app" "$RUNNER_TEMP/notarize.zip"
-                xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+                ditto -c -k --keepParent "Vivimagic GC Suite.app" "$RUNNER_TEMP/notarize-app.zip"
+                xcrun notarytool submit "$RUNNER_TEMP/notarize-app.zip" \
                   --apple-id "$APPLE_ID" \
                   --password "$APPLE_APP_PASSWORD" \
                   --team-id "$APPLE_TEAM_ID" \
                   --wait
-                xcrun stapler staple "Vivimagic GC Suite.app" || true
-                echo "[OK] Apple Notarization complete and ticket stapled."
+                xcrun stapler staple "Vivimagic GC Suite.app"
+                spctl --assess --type execute --verbose "Vivimagic GC Suite.app"
+                echo "[OK] Apple Notarization complete and stapled on .app."
               fi
             fi
-            rm -f "$CERT_PATH" "$RUNNER_TEMP/notarize.zip"
           else
-            echo "[INFO] Apple Developer ID secrets not configured; keeping ad-hoc codesign."
+            echo "[INFO] Apple Developer ID secrets not configured; keeping verified ad-hoc codesign."
           fi
 
-      - name: Package macOS .dmg disk image and .zip archive
-        run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           mkdir -p dist/macos dmg-stage
           cp -R "Vivimagic GC Suite.app" "dmg-stage/"
           ln -s /Applications "dmg-stage/Applications"
           cp LICENSE.txt "dmg-stage/LICENSE.txt" 2>/dev/null || true
 
+          DMG_OUT="dist/macos/Vivimagic-GC-Suite-$TAG-macos-universal.dmg"
           # Build compressed UDZO .dmg for drag-and-drop macOS installation
           hdiutil create \
             -volname "Vivimagic GC Suite $TAG" \
             -srcfolder dmg-stage \
             -ov -format UDZO \
-            "dist/macos/Vivimagic-GC-Suite-$TAG-macos-universal.dmg"
+            "$DMG_OUT"
+
+          if [ -n "$SIGN_ID" ]; then
+            codesign --force --timestamp --sign "$SIGN_ID" "$DMG_OUT"
+            codesign --verify --verbose=2 "$DMG_OUT"
+            if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+              xcrun notarytool submit "$DMG_OUT" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_APP_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID" \
+                --wait
+              xcrun stapler staple "$DMG_OUT"
+              echo "[OK] Signed and notarized outer .dmg container for macOS 27.3 Gatekeeper."
+            fi
+          fi
 
           # Also package resource-fork-safe .zip of the .app bundle
           ditto -c -k --sequesterRsrc --keepParent \
@@ -181,25 +232,38 @@ jobs:
 
       - name: Resolve release tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.release_tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
-            TAG="${{ github.ref_name }}"
+            TAG="$REF_NAME"
           fi
           TAG="${TAG:-$DEFAULT_TAG}"
+          case "$TAG" in
+            *[!0-9A-Za-z._-]*|'') echo "Invalid release tag format." >&2; exit 1 ;;
+          esac
           VER="${TAG#v}"
           case "$VER" in
             [0-9]*) ;;
-            *) VER="2.0.0" ;;
+            *) VER="2.1.0" ;;
           esac
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\nver=%s\n' "$TAG" "$VER" >> "$GITHUB_OUTPUT"
 
       - name: Validate and package Linux installers (.sh, .tar.gz, .deb)
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.ver }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          VER="${{ steps.meta.outputs.ver }}"
+          case "$TAG" in
+            *[!0-9A-Za-z._-]*|'') echo "Invalid release tag format." >&2; exit 1 ;;
+          esac
+          case "$VER" in
+            *[!0-9A-Za-z._+-]*|'') VER="2.1.0" ;;
+          esac
           tr -d '\r' < Vivimagic-MayflashW012-Setup-Linux.sh > Vivimagic-MayflashW012-Setup-Linux.sh.lf
           mv Vivimagic-MayflashW012-Setup-Linux.sh.lf Vivimagic-MayflashW012-Setup-Linux.sh
           chmod +x Vivimagic-MayflashW012-Setup-Linux.sh
@@ -257,11 +321,13 @@ jobs:
           Depends: bash, python3
           Recommends: python3-tk, policykit-1 | pkexec
           Maintainer: Vivimagic <https://github.com/Vivimagic>
-          Description: Vivimagic GC Suite 4-Port GameCube Controller Adapter Setup (v2.0.0)
+          Description: Vivimagic GC Suite 4-Port GameCube Controller Adapter Setup (v2.1.0)
            Configures 057E:0337 udev permissions, native uinput bridge, Dolphin/Slippi USB handover,
            and includes a live GameCube controller & rumble tester.
           EOF_CTRL
 
+          chmod 755 "$DEB_ROOT/DEBIAN"
+          chmod 644 "$DEB_ROOT/DEBIAN/control"
           dpkg-deb --build "$DEB_ROOT" "dist/linux/vivimagic-gc-suite_${VER}_all.deb"
 
       - name: Upload Linux artifacts
@@ -271,29 +337,37 @@ jobs:
           path: dist/linux/*
 
   publish-release:
-    name: Publish v2.0.0 GitHub Release
+    name: Publish v2.1.0 GitHub Release
     needs: [build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
       - name: Resolve release tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.release_tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
-            TAG="${{ github.ref_name }}"
+            TAG="$REF_NAME"
           fi
           TAG="${TAG:-$DEFAULT_TAG}"
+          case "$TAG" in
+            *[!0-9A-Za-z._-]*|'') echo "Invalid release tag format." >&2; exit 1 ;;
+          esac
           VER="${TAG#v}"
           case "$VER" in
             [0-9]*) ;;
-            *) VER="2.0.0" ;;
+            *) VER="2.1.0" ;;
           esac
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\nver=%s\n' "$TAG" "$VER" >> "$GITHUB_OUTPUT"
 
       - name: Download all platform artifacts
         uses: actions/download-artifact@v8
@@ -308,24 +382,31 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Prepare formatted Release Notes & Changelog
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.ver }}
+          BASE_TAG: 'v2.1.0'
+          BASE_VER: '2.1.0'
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          VER="${{ steps.meta.outputs.ver }}"
+          case "$TAG" in
+            *[!0-9A-Za-z._-]*|'') echo "Invalid release tag format." >&2; exit 1 ;;
+          esac
+          case "$VER" in
+            *[!0-9A-Za-z._+-]*|'') VER="$BASE_VER" ;;
+          esac
           if [ -f "RELEASE_NOTES.md" ]; then
-            cp RELEASE_NOTES.md release-notes.md
-            sed -i "s/v2.0.0/$TAG/g; s/2.0.0/$VER/g" release-notes.md
+            python3 -c 'import os; s=open("RELEASE_NOTES.md",encoding="utf-8").read().replace(os.environ["BASE_TAG"],os.environ["TAG"]).replace(os.environ["BASE_VER"],os.environ["VER"]); open("release-notes.md","w",encoding="utf-8").write(s)'
           else
-            cat <<'EOF_NOTES' > release-notes.md
+            cat <<'EOF_NOTES' > release-notes.md.tmpl
           # Vivimagic GC Suite — __TAG__
 
           **Next-Gen 4-Port GameCube Controller Adapter Driver, Live System Tray, Dual XInput/DS4 Emulation & Firmware SDK**
 
           ## What's New in __TAG__
-          - **Dedicated Settings Window & Animated Controls**: 360° rotating Settings icon, separate Light & Dark mode animated buttons, and a persistent Live System Tray toggle.
-          - **True Smooth 0–100% Analog Triggers**: Restored v1-faithful progressive L/R analog trigger scaling with zero digital click snapping.
-          - **GameCube-Authentic Live Tester**: Streamlined 10-button 5×2 layout (`A, B, X, Y, Z`, `START`, D-pad) with live stick/trigger telemetry and rumble controls.
-          - **Dark Mode Polish & Live Status Sync**: Crisp white/light text on disabled buttons during installs/updates and automatic live adapter status updates.
-          - **1000 Hz MMCSS Polling, Xbox 360 / DualShock 4 Emulation, Per-Port P1–P4 Calibration, Anti-Snapback, Sigma-Delta Rumble, Window-Focus Dolphin Handover, & Built-In GitHub Auto-Updater**.
+          - **In-App Live Bridge Controls (Full System Tray Parity)**: New **Bridge Controls** button in the app header and 2-tab Settings dialog giving direct in-app access to Nintendo Button Layout, Virtual Mode (Xbox 360 / DualShock 4), Trigger Curve, Dolphin Handover mode, Pause/Resume Bridge, Re-Center All Sticks (P1–P4), and Start/Exit Bridge — even with the System Tray disabled.
+          - **Two-Way Live Config Sync & Restart Persistence**: Settings changed in the app immediately hot-reload the running bridge and refresh System Tray labels.
+          - **Fixed System Tray Ampersand**: Restored `&` in `Open Setup & Live Tester...`.
+          - **Full v2 Suite**: True smooth 0–100% analog triggers, 1000 Hz MMCSS polling, GameCube-authentic 5×2 Live Tester, Dark/Light mode polish, and built-in GitHub Auto-Update Checker.
 
           ## Downloads
           - **Windows 10 / 11 (64-bit)**: `Vivimagic-GC-Suite-__TAG__-win-x64.exe`
@@ -336,16 +417,21 @@ jobs:
           ---
           Copyright (c) 2026 Ashley Glover. All Rights Reserved.
           EOF_NOTES
-            sed -i "s/__TAG__/$TAG/g; s/__VER__/$VER/g" release-notes.md
+            python3 -c 'import os; s=open("release-notes.md.tmpl",encoding="utf-8").read().replace("__TAG__",os.environ["TAG"]).replace("__VER__",os.environ["VER"]); open("release-notes.md","w",encoding="utf-8").write(s)'
+            rm -f release-notes.md.tmpl
           fi
 
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
+          case "$TAG" in
+            *[!0-9A-Za-z._-]*|'') echo "Invalid release tag format." >&2; exit 1 ;;
+          esac
           RELEASE_FLAGS="--latest"
-          if [ "${{ inputs.prerelease }}" = "true" ]; then
+          if [ "$PRERELEASE" = "true" ]; then
             RELEASE_FLAGS="--prerelease"
           fi
 
